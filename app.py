@@ -52,6 +52,18 @@ def scrivi_config(dati: dict) -> None:
     os.replace(tmp, c / "config.json")
 
 
+def apri_cartella(d: Path) -> None:
+    """Il file manager del sistema sulla cartella: Windows ha il suo gesto, Linux xdg-open.
+    Un errore resta qui: un'eccezione in uno slot PyQt6 chiude l'app."""
+    try:
+        if os.name == "nt":
+            os.startfile(str(d))  # noqa: S606 — solo Windows
+        else:
+            subprocess.Popen(["xdg-open", str(d)])
+    except OSError:
+        pass
+
+
 def madre_predefinita() -> Path:
     d = Path.home() / "Downloads"
     return d if d.is_dir() else Path.home()
@@ -203,7 +215,7 @@ class Scheda(QFrame):
         self.riprova = QPushButton("Try the missing ones again"); self.riprova.hide()
         self.riprova.clicked.connect(self.premi_riprova)
         self.apri = QPushButton("Open folder"); self.apri.hide()
-        self.apri.clicked.connect(lambda: subprocess.Popen(["xdg-open", str(self.dest)]))
+        self.apri.clicked.connect(lambda: apri_cartella(self.dest))
         self.togli = QPushButton("Remove"); self.togli.hide()
         self.togli.setToolTip("Remove this from the list (the folder stays)")
         self.togli.clicked.connect(self.premi_togli)

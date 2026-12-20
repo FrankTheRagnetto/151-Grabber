@@ -124,10 +124,20 @@ class Buco:
 
 # ---------------------------------------------------------------- nomi
 
+_RISERVATI_WIN = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
 def nome_cartella_pulito(nome: str) -> str:
     nome = re.sub(r"[\x00-\x1f/\\]", " ", nome or "")
+    if os.name == "nt":   # Windows rifiuta questi caratteri e questi nomi in una cartella
+        nome = re.sub(r'[<>:"|?*]', " ", nome)
     nome = re.sub(r"\s+", " ", nome).strip().strip(".")
-    return nome[:120].strip()
+    nome = nome[:120].strip()
+    if os.name == "nt":   # né punto né spazio in fondo, né un nome riservato (CON, NUL, COM1…)
+        nome = nome.rstrip(". ")
+        if nome.split(".")[0].strip().upper() in _RISERVATI_WIN:
+            nome = "_" + nome
+    return nome
 
 
 def cartella_di_arrivo(madre: Path, nome: str) -> Path:
