@@ -4,6 +4,25 @@ Paste a link, get every image on the page saved in order: 001.jpg, 002.png, … 
 
 Part of The 151 Universe family of apps.
 
+## Download
+
+Version 0.7.6, from the [latest release](https://github.com/FrankTheRagnetto/151-Grabber/releases/latest):
+
+- **Android**: [151-grabber-0.7.6.apk](https://github.com/FrankTheRagnetto/151-Grabber/releases/latest/download/151-grabber-0.7.6.apk)
+- **Linux**: [151-grabber-0.7.6-linux.tar.gz](https://github.com/FrankTheRagnetto/151-Grabber/releases/latest/download/151-grabber-0.7.6-linux.tar.gz) – unpack it, install the Python parts once (`pip install PyQt6 requests beautifulsoup4 pillow`, Python 3.10+) and run `./run.sh`.
+
+**Android** – download the APK on the phone, open it and allow your browser to install apps when Android asks. If you already have a copy of this app that you built yourself, uninstall it first: Android does not update an app signed with a different key. Release APKs are signed with the certificate SHA-256 `BA:F6:6C:75:55:C0:EE:8A:72:ED:FF:86:93:2B:78:A5:97:37:A5:8E:F8:B0:FE:D2:27:D2:D9:D6:8C:64:8F:B1` (`apksigner verify --print-certs <file>.apk`).
+
+Every release lists the SHA-256 of its files in its notes.
+
+<img src="docs/screenshots/grabber-phone.png" alt="On a clean phone" width="360">
+
+*On a clean phone.*
+
+## Known limits
+
+- No Windows build: the desktop app runs from Python source.
+
 ## What it does
 - Reads the page and saves its images in the order the page shows them, at the best size the page offers.
 - Follows the "next" arrow on sites that show one image per page, staying in the same chapter.

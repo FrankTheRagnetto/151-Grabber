@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -99,7 +98,7 @@ class Scarico : Service() {
         fun parti(ctx: Context, r: Corsa.Richiesta, alPostoDi: Corsa.Lavoro? = null): Corsa.Lavoro {
             val l = Corsa.nuovo(r, alPostoDi)
             val i = Intent(ctx, Scarico::class.java)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            ctx.startForegroundService(i)
             return l
         }
 
@@ -220,37 +219,59 @@ class Scarico : Service() {
         principale.post { avvia() }   // sul filo principale, come onStartCommand: niente stopSelf a metà di un avvio
     }
 
+    private fun lasciaLucchetto() { try { lucchetto?.let { if (it.isHeld) it.release() } } catch (_: Exception) {} }
+
     private fun fermati() {
-        try { lucchetto?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        lasciaLucchetto()
         lucchetto = null
         if (inPrimoPiano) {
-            if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             inPrimoPiano = false
         }
         stopSelf()
     }
 
     override fun onDestroy() {
-        try { lucchetto?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        lasciaLucchetto()
         super.onDestroy()
     }
 
     private fun piccola(d: ByteArray): Boolean {
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(d, 0, d.size, o)
-        if (o.outWidth <= 0 || o.outHeight <= 0) return false   // non la legge (es. tif): la teniamo
-        return o.outWidth < Grabber.MIN_LATO && o.outHeight < Grabber.MIN_LATO
+        val (w, h) = CuciBitmap.misura(d) ?: return false   // non la legge (es. tif): la teniamo
+        return w < Grabber.MIN_LATO && h < Grabber.MIN_LATO
     }
 }
 
-/** Una riga per la notifica e lo schermo. */
+private fun immagini(n: Int) = "$n ${if (n == 1) "image" else "images"}"
+private fun cartelle(n: Int) = "$n folder${if (n != 1) "s" else ""}"
+
+/** Una riga per la notifica. */
 fun riassunto(r: Risultato): String {
-    val parola = if (r.salvate == 1) "image" else "images"
-    val base = if (r.pagineFatte > 0) "${r.salvate} $parola in ${r.pagineFatte} folder${if (r.pagineFatte != 1) "s" else ""}"
-               else "${r.salvate} $parola"
+    val base = if (r.pagineFatte > 0) "${immagini(r.salvate)} in ${cartelle(r.pagineFatte)}" else immagini(r.salvate)
     val extra = mutableListOf<String>()
     if (r.pagineFallite.isNotEmpty()) extra.add("${r.pagineFallite.size} pages didn't open")
     if (r.fermata.isNotEmpty()) extra.add(r.fermata)
     extra.addAll(Grabber.righeMancanti(r, corte = true))
     return base + if (extra.isEmpty()) "" else " · " + extra.joinToString(" · ")
+}
+
+/** Il testo della scheda di un giro finito, sullo schermo. */
+fun testoFinito(r: Risultato, n: String): String {
+    if (r.annullato && r.salvate == 0) return "Cancelled: nothing was saved."
+    val extraPagine = if (r.pagineFallite.isNotEmpty()) "${r.pagineFallite.size} pages didn't open: " + r.pagineFallite.take(5).joinToString(", ") + (if (r.pagineFallite.size > 5) "…" else "") else null
+    var riga = if (r.pagineFatte > 0) "${immagini(r.salvate)} saved in Downloads → “$n”, ${cartelle(r.pagineFatte)}."
+    else "${immagini(r.salvate)} saved in Downloads → “$n”."
+    if (r.annullato) riga = "Cancelled. $riga"
+    val extra = mutableListOf<String>()
+    if (r.sfogliate > 0) extra.add("followed the site's “next” arrow through ${r.sfogliate} pages")
+    if (r.fermata.isNotEmpty()) extra.add(r.fermata)
+    extraPagine?.let { extra.add(it) }
+    if (r.pagineVuote.isNotEmpty()) extra.add("no pictures on: " + r.pagineVuote.take(5).joinToString(", ") + if (r.pagineVuote.size > 5) "…" else "")
+    if (r.rallentato) extra.add("the site asked to slow down, so fewer chapters ran at once")
+    if (r.arredo > 0) extra.add("${r.arredo} site pictures (logo, menus) left out")
+    if (r.piccole > 0) extra.add("${r.piccole} tiny icons skipped")
+    if (r.doppie > 0) extra.add("${r.doppie} duplicates skipped")
+    if (r.strisce > 0) extra.add("${r.strisce} strips joined to their page")
+    extra.addAll(Grabber.righeMancanti(r))
+    return riga + if (extra.isEmpty()) "" else "\n" + extra.joinToString(" · ")
 }

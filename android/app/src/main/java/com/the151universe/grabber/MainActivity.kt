@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.Editable
@@ -225,8 +224,10 @@ class MainActivity : Activity() {
     // -- stato a schermo
     private fun mostra(t: String, errore: Boolean = false, ok: Boolean = false) {
         esito.text = t
-        esito.setTextColor(getColor(when { errore -> R.color.errore; ok -> R.color.ok; else -> R.color.testo }))
+        esito.setTextColor(coloreEsito(errore, ok))
     }
+
+    private fun coloreEsito(errore: Boolean, ok: Boolean) = getColor(when { errore -> R.color.errore; ok -> R.color.ok; else -> R.color.testo })
 
     /** Solo mentre cerca le pagine: il modulo è fermo. Gli scarichi non lo bloccano mai. */
     private fun occupato(si: Boolean) {
@@ -311,8 +312,7 @@ class MainActivity : Activity() {
     private fun aggiornaScheda(sc: Scheda) {
         val l = sc.lavoro
         sc.nome.text = l.nome
-        fun colore(errore: Boolean = false, ok: Boolean = false) =
-            sc.testo.setTextColor(getColor(when { errore -> R.color.errore; ok -> R.color.ok; else -> R.color.testo }))
+        fun colore(errore: Boolean = false, ok: Boolean = false) = sc.testo.setTextColor(coloreEsito(errore, ok))
         when (val st = l.stato) {
             is Corsa.Stato.Attesa -> {
                 sc.barra.visibility = View.VISIBLE; sc.barra.isIndeterminate = true
@@ -339,28 +339,6 @@ class MainActivity : Activity() {
     override fun onPause() { Corsa.smetti(ascolta); super.onPause() }
 
     private fun fine() { stop = null; vai.isEnabled = true; occupato(false) }
-
-    private fun testoFinito(r: Risultato, n: String): String {
-        if (r.annullato && r.salvate == 0) return "Cancelled: nothing was saved."
-        val extraPagine = if (r.pagineFallite.isNotEmpty()) "${r.pagineFallite.size} pages didn't open: " + r.pagineFallite.take(5).joinToString(", ") + (if (r.pagineFallite.size > 5) "…" else "") else null
-        val parola = if (r.salvate == 1) "image" else "images"
-        var riga = if (r.pagineFatte > 0)
-            "${r.salvate} $parola saved in Downloads → “$n”, ${r.pagineFatte} folder${if (r.pagineFatte != 1) "s" else ""}."
-        else "${r.salvate} $parola saved in Downloads → “$n”."
-        if (r.annullato) riga = "Cancelled. $riga"
-        val extra = mutableListOf<String>()
-        if (r.sfogliate > 0) extra.add("followed the site's “next” arrow through ${r.sfogliate} pages")
-        if (r.fermata.isNotEmpty()) extra.add(r.fermata)
-        extraPagine?.let { extra.add(it) }
-        if (r.pagineVuote.isNotEmpty()) extra.add("no pictures on: " + r.pagineVuote.take(5).joinToString(", ") + if (r.pagineVuote.size > 5) "…" else "")
-        if (r.rallentato) extra.add("the site asked to slow down, so fewer chapters ran at once")
-        if (r.arredo > 0) extra.add("${r.arredo} site pictures (logo, menus) left out")
-        if (r.piccole > 0) extra.add("${r.piccole} tiny icons skipped")
-        if (r.doppie > 0) extra.add("${r.doppie} duplicates skipped")
-        if (r.strisce > 0) extra.add("${r.strisce} strips joined to their page")
-        extra.addAll(Grabber.righeMancanti(r))
-        return riga + if (extra.isEmpty()) "" else "\n" + extra.joinToString(" · ")
-    }
 
     private fun premiAnnulla(sc: Scheda) {
         val l = sc.lavoro

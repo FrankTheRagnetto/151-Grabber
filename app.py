@@ -102,10 +102,38 @@ class Lavoro(QObject):
             self._emetti(self.errore, f"Something went wrong: {e.__class__.__name__}: {e}")
 
 
+ANNULLATO_VUOTO = "Cancelled: nothing was saved."
+
+
+def _avvia_lavoro(madre, fare, avanza, finito, errore):
+    """`fare` in un QThread figlio di `madre`, coi segnali già collegati; torna (thread, lavoro)."""
+    thread = QThread(madre)
+    lavoro = Lavoro(fare)
+    lavoro.moveToThread(thread)
+    thread.started.connect(lavoro.run)
+    lavoro.avanza.connect(avanza)
+    lavoro.finito.connect(finito)
+    lavoro.errore.connect(errore)
+    thread.start()
+    return thread, lavoro
+
+
+def _ferma_lavoro(chi):
+    """Il thread di `chi` (Scheda o Finestra) ha finito: si chiude e si dimentica."""
+    if chi.thread:
+        chi.thread.quit(); chi.thread.wait()
+    chi.thread = chi.lavoro = None
+
+
+def _avanza_barra(barra, fatte, totale):
+    if totale:
+        barra.setRange(0, totale); barra.setValue(fatte)
+
+
 def testo_esito(ris) -> tuple[str, str]:
     """Il riassunto a schermo di un giro finito: (testo, stato)."""
     if ris.annullato and not ris.salvate:
-        return "Cancelled: nothing was saved.", ""
+        return ANNULLATO_VUOTO, ""
     parola = "image" if ris.salvate == 1 else "images"
     if ris.pagine_fatte:
         cart = "folder" if ris.pagine_fatte == 1 else "folders"
@@ -195,25 +223,15 @@ class Scheda(QFrame):
         self.annulla.show(); self.annulla.setEnabled(True); self.togli.hide()
         self.riprova.hide(); self.apri.hide()
         _metti_esito(self.esito, "Reading the page…")
-        self.thread = QThread(self)
-        self.lavoro = Lavoro(fare)
-        self.lavoro.moveToThread(self.thread)
-        self.thread.started.connect(self.lavoro.run)
-        self.lavoro.avanza.connect(self._avanza)
-        self.lavoro.finito.connect(self._finito)
-        self.lavoro.errore.connect(self._errore)
-        self.thread.start()
+        self.thread, self.lavoro = _avvia_lavoro(self, fare, self._avanza, self._finito, self._errore)
         self.cambiata.emit()
 
     def _avanza(self, fatte, totale, msg):
-        if totale:
-            self.barra.setRange(0, totale); self.barra.setValue(fatte)
+        _avanza_barra(self.barra, fatte, totale)
         _metti_esito(self.esito, msg)
 
     def _chiudi(self):
-        if self.thread:
-            self.thread.quit(); self.thread.wait()
-        self.thread = self.lavoro = None
+        _ferma_lavoro(self)
         self.stato = "fine"
         self.barra.hide(); self.annulla.hide(); self.togli.show()
 
@@ -235,7 +253,7 @@ class Scheda(QFrame):
         if self.stato == "attesa":       # non è ancora partita: via dalla fila
             self.stato = "fine"
             self.barra.hide(); self.annulla.hide(); self.togli.show()
-            _metti_esito(self.esito, "Cancelled: nothing was saved.")
+            _metti_esito(self.esito, ANNULLATO_VUOTO)
             self.cambiata.emit()
         elif self.lavoro is not None:
             self.lavoro.stop.set()
@@ -278,7 +296,6 @@ class Finestra(QWidget):
         self.thread: QThread | None = None
         self.lavoro: Lavoro | None = None
         self.pagine: list | None = None      # elenco trovato (modo più pagine)
-        self.pagine_di: str = ""             # per quale link
 
         titolo = QLabel("151 Grabber"); titolo.setObjectName("titolo")
         aiuto = QLabel("Paste a link: every image on that page goes into one folder, "
@@ -394,7 +411,6 @@ class Finestra(QWidget):
 
     def _mostra_elenco(self, pagine):
         self.pagine = pagine
-        self.pagine_di = self.link.text()
         self.elenco.blockSignals(True)
         self.elenco.clear()
         for p in pagine:
@@ -468,15 +484,8 @@ class Finestra(QWidget):
             return
         self._esito("Looking for pages…")
         self.barra.setRange(0, 0)
-        self.thread = QThread(self)
-        self.lavoro = Lavoro(fare)
+        self.thread, self.lavoro = _avvia_lavoro(self, fare, self._avanza, self._trovate, self._errore)
         self._occupato(True)
-        self.lavoro.moveToThread(self.thread)
-        self.thread.started.connect(self.lavoro.run)
-        self.lavoro.avanza.connect(self._avanza)
-        self.lavoro.finito.connect(self._trovate)
-        self.lavoro.errore.connect(self._errore)
-        self.thread.start()
 
     # -- gli scarichi
     def _nuovo_scarico(self, dest: Path, fare):
@@ -517,14 +526,11 @@ class Finestra(QWidget):
         return self.lavoro is not None or any(s.stato in ("attesa", "va") for s in self.scarichi)
 
     def _avanza(self, fatte, totale, msg):
-        if totale:
-            self.barra.setRange(0, totale); self.barra.setValue(fatte)
+        _avanza_barra(self.barra, fatte, totale)
         self._esito(msg)
 
     def _chiudi_lavoro(self):
-        if self.thread:
-            self.thread.quit(); self.thread.wait()
-        self.thread = self.lavoro = None
+        _ferma_lavoro(self)
         self.vai.setEnabled(True)
         self._occupato(False)
 

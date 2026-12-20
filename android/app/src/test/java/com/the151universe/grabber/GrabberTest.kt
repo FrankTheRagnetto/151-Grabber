@@ -200,8 +200,12 @@ class GrabberTest {
         HTML["/strisce"] = foto.keys.joinToString("") { """<img src="/st/$it.jpg">""" }
         Grabber.cucitore = object : Cucitore {
             override fun misura(d: ByteArray) = perSha[sha(d)]?.let { (it[0] as Int) to (it[1] as Int) }
-            override fun riga(d: ByteArray, y: Int): IntArray? = perSha[sha(d)]?.let { if (y == 0) it[2] as IntArray else it[3] as IntArray }
-            override fun unisci(sopra: ByteArray, sotto: ByteArray) = sopra + sotto
+            // fondo di sopra = it[3], cima di sotto = it[2]; cucite = i byte uno dietro l'altro
+            override fun cuciSe(sopra: ByteArray, sotto: ByteArray, vaBene: (IntArray, IntArray) -> Boolean): ByteArray? {
+                val fondo = perSha[sha(sopra)]?.get(3) as? IntArray ?: return null
+                val cima = perSha[sha(sotto)]?.get(2) as? IntArray ?: return null
+                return if (vaBene(fondo, cima)) sopra + sotto else null
+            }
         }
         try {
             var salvate: List<Foto> = emptyList()
@@ -382,11 +386,6 @@ class GrabberTest {
         }
         assertEquals(nomi.size, java.io.File(GrabberTest::class.java.getResource("/indovina/blog.html")!!.toURI()).parentFile.list()!!.size)
         assertEquals("", rossi.joinToString("\n"))
-    }
-
-    @Test fun nomiFile() {
-        assertEquals("001.jpg", Grabber.nomeFile(1, 8, ".jpg"))
-        assertEquals("0042.png", Grabber.nomeFile(42, 1200, ".png"))
     }
 
     @Test fun nomeCartella() {

@@ -53,18 +53,10 @@ class Risultato(val impronte: MutableSet<String> = java.util.Collections.synchro
 /** Legge e scrive i pixel per cucire le strisce: sul telefono Bitmap (`CuciBitmap`), nelle prove uno finto. */
 interface Cucitore {
     fun misura(d: ByteArray): Pair<Int, Int>?
-    /** I grigi (0-255, come Pillow «L») della riga y. */
-    fun riga(d: ByteArray, y: Int): IntArray?
-    /** `sotto` attaccata sotto `sopra`, senza perdite. */
-    fun unisci(sopra: ByteArray, sotto: ByteArray): ByteArray?
-    /** Le due righe del taglio (fondo di `sopra`, cima di `sotto`) e, se `vaBene` le accetta, la pagina
-     *  intera. Il telefono la riscrive per aprire ogni foto una volta sola (batteria). */
-    fun cuciSe(sopra: ByteArray, sotto: ByteArray, vaBene: (fondo: IntArray, cima: IntArray) -> Boolean): ByteArray? {
-        val (_, ha) = misura(sopra) ?: return null
-        val fondo = riga(sopra, ha - 1) ?: return null
-        val cima = riga(sotto, 0) ?: return null
-        return if (vaBene(fondo, cima)) unisci(sopra, sotto) else null
-    }
+    /** Le due righe del taglio in grigi 0-255 come Pillow «L» (fondo di `sopra`, cima di `sotto`) e, se
+     *  `vaBene` le accetta, `sotto` attaccata sotto `sopra` senza perdite. Ogni foto si apre una volta sola
+     *  (batteria). */
+    fun cuciSe(sopra: ByteArray, sotto: ByteArray, vaBene: (fondo: IntArray, cima: IntArray) -> Boolean): ByteArray?
 }
 
 /** Un file da scrivere: nome («004.jpg»), byte, estensione. */
@@ -80,8 +72,8 @@ class Mancante(val cartella: String, val urls: List<String>, val referer: String
 /** Il posto di una foto che non è arrivata, dentro la lista dei posti di una pagina. */
 class Buco(val urls: List<String>, val morta: Boolean = false)
 
-/** Un link verso un'altra pagina: `nome` è l'ultima parte, quella che vede chi lo usa. */
-/** testo = il testo del link sulla pagina («Chapter 12»): aiuta indovina. */
+/** Un link verso un'altra pagina: `nome` è l'ultima parte, quella che vede chi lo usa;
+ *  `testo` = il testo del link sulla pagina («Chapter 12»): aiuta indovina. */
 class Pagina(val url: String, var nome: String, var scelta: Boolean = true, val testo: String = "")
 
 object Grabber {
@@ -148,11 +140,14 @@ object Grabber {
         } catch (e: Exception) { null }
     }
 
+    /** Il <base href> della pagina, se c'è: da lì partono i link relativi. */
+    private fun baseDi(doc: org.jsoup.nodes.Document, baseIn: String): String =
+        doc.selectFirst("base[href]")?.let { assoluto(baseIn, it.attr("href")) } ?: baseIn
+
     /** Ogni voce: candidati in ordine (la grande, poi la riserva mostrata). */
     fun trovaImmagini(html: String, baseIn: String): List<List<String>> {
         val doc = Jsoup.parse(html, baseIn)
-        var base = baseIn
-        doc.selectFirst("base[href]")?.let { assoluto(baseIn, it.attr("href"))?.let { b -> base = b } }
+        val base = baseDi(doc, baseIn)
         val visti = HashSet<String>()
         val ordine = mutableListOf<List<String>>()
         val tags = mutableListOf<Element>()   // il tag di ogni voce, per riconoscere il lettore
@@ -409,15 +404,8 @@ object Grabber {
         val fatte = AtomicInteger(0)
         val pool = Executors.newFixedThreadPool(paralleli)
         for (i in urls.indices) pool.execute {
-            var motivo: String? = null
-            var morte = 0
-            for (u in urls[i]) {
-                if (stop.get()) break
-                val d = try { conRiprova(stop, 2) { scarica(u, base, stop) } } catch (e: Exception) {
-                    motivo = e.message ?: e.javaClass.simpleName; if ((e as? GrabError)?.morta == true) morte++; null } ?: continue
-                if (estensione(d) != null) { dati[i] = d; break }
-                if (motivo == null) motivo = "not an image"
-            }
+            val (d, motivo, morte) = prendi(urls[i], base, stop)
+            dati[i] = d
             if (dati[i] == null && !stop.get() && motivo != "not an image")
                 synchronized(ris.fallite) { ris.fallite.add(urls[i][0].take(200) to (motivo ?: "?")); perse[i] = morte == urls[i].size }
             val f = fatte.incrementAndGet()
@@ -438,23 +426,42 @@ object Grabber {
         }
         unisciStrisce(dati, perse, ris)
         val tenute = mutableListOf<Any>()
-        val md = MessageDigest.getInstance("SHA-256")
         for ((i, d) in dati.withIndex()) {
             if (i in perse) { tenute.add(Buco(urls[i], perse[i] == true)); continue }   // posto libero
             if (d == null) continue
             val ext = estensione(d) ?: continue
-            val imp = md.digest(d).joinToString("") { "%02x".format(it) }
-            // più capitoli insieme: «già salvata?» e «ora è salvata» in un gesto solo
-            val tenuta = synchronized(impronte) {
-                when {
-                    imp in impronte -> { ris.doppie++; false }
-                    piccola(d) -> { ris.piccole++; false }
-                    else -> { impronte.add(imp); true }
-                }
-            }
-            if (tenuta) tenute.add(d to ext)
+            if (nuova(d, impronte, piccola, ris)) tenute.add(d to ext)
         }
         return tenute
+    }
+
+    /** I candidati di una foto in ordine, fino al primo che è davvero un'immagine:
+     *  (dati o null, motivo dell'ultimo no, quanti candidati il sito dice morti).
+     *  fermaFraCandidati=false: «riprova» prova tutti i candidati anche dopo Cancel, come ha sempre fatto. */
+    private fun prendi(urls: List<String>, referer: String, stop: AtomicBoolean, fermaFraCandidati: Boolean = true): Triple<ByteArray?, String?, Int> {
+        var motivo: String? = null
+        var morte = 0
+        for (u in urls) {
+            if (fermaFraCandidati && stop.get()) break
+            val d = try { conRiprova(stop, 2) { scarica(u, referer, stop) } } catch (e: Exception) {
+                motivo = e.message ?: e.javaClass.simpleName; if ((e as? GrabError)?.morta == true) morte++; null } ?: continue
+            if (estensione(d) != null) return Triple(d, motivo, morte)
+            if (motivo == null) motivo = "not an image"
+        }
+        return Triple(null, motivo, morte)
+    }
+
+    /** Foto mai vista e non un'icona: si segna in `impronte` e torna true. «Già salvata?» e «ora è salvata»
+     *  in un gesto solo (più capitoli insieme). Con `ris` conta anche doppioni e icone scartati. */
+    private fun nuova(d: ByteArray, impronte: MutableSet<String>, piccola: (ByteArray) -> Boolean, ris: Risultato? = null): Boolean {
+        val imp = MessageDigest.getInstance("SHA-256").digest(d).joinToString("") { "%02x".format(it) }
+        return synchronized(impronte) {
+            when {
+                imp in impronte -> { ris?.let { it.doppie++ }; false }
+                piccola(d) -> { ris?.let { it.piccole++ }; false }
+                else -> { impronte.add(imp); true }
+            }
+        }
     }
 
     /** Numera i posti nell'ordine della pagina: le arrivate si scrivono, le mancate lasciano il numero libero. */
@@ -575,21 +582,29 @@ object Grabber {
 
     private fun pulito(u: String) = u.substringBefore('#').trimEnd('/')
 
+    /** href che non portano a un'altra pagina. */
+    private val SALTA = listOf("#", "javascript:", "mailto:", "tel:", "data:")
+    private fun daSaltare(h: String) = h.isEmpty() || SALTA.any { h.startsWith(it) }
+
+    /** Il link porta a un file (foto, pdf, zip…), non a una pagina. */
+    private fun eFile(u: String): Boolean {
+        val percorso = try { URLDecoder.decode(u.substringBefore('?'), "UTF-8") } catch (e: Exception) { u }.lowercase()
+        return NON_PAGINE.any { percorso.endsWith(it) }
+    }
+
     /** Il link della pagina dopo, o null se il capitolo è finito. Prima la freccia che va a un numero
      *  dopo; poi un link qualunque al numero +1; la freccia senza numero solo sulle pagine da una foto. */
     fun paginaDopo(html: String, baseIn: String, partenza: String, visti: Set<String>, lasco: Boolean, evita: Set<String> = emptySet()): String? {
         val doc = Jsoup.parse(html, baseIn)
-        var base = baseIn
-        doc.selectFirst("base[href]")?.let { assoluto(baseIn, it.attr("href"))?.let { b -> base = b } }
+        val base = baseDi(doc, baseIn)
         val casa = dominio(base)
         val io = base.substringBefore('#')
         fun buono(hIn: String?): String? {
             val h = (hIn ?: "").trim()
-            if (h.isEmpty() || listOf("#", "javascript:", "mailto:", "tel:", "data:").any { h.startsWith(it) }) return null
+            if (daSaltare(h)) return null
             val u = assoluto(base, h) ?: return null
             if (u.startsWith("data:") || dominio(u) != casa || chiave(u) == chiave(io) || pulito(u) in visti || pulito(u) in evita) return null
-            val percorso = try { URLDecoder.decode(u.substringBefore('?'), "UTF-8") } catch (e: Exception) { u }.lowercase()
-            if (NON_PAGINE.any { percorso.endsWith(it) } || !stessoCapitolo(partenza, u, lasco)) return null
+            if (eFile(u) || !stessoCapitolo(partenza, u, lasco)) return null
             return u
         }
         data class F(val senzaNumero: Boolean, val passo: Long, val u: String)
@@ -712,8 +727,6 @@ object Grabber {
         return n.take(80)
     }
 
-    private fun senzaBarra(u: String) = u.trimEnd('/')
-
     private val ONCLICK = Regex("""(?:location(?:\.href)?|window\.open)\s*(?:=|\()\s*['"]([^'"]+)['"]""", I)
 
     /** Il testo di un elemento come lo legge il PC (get_text(" ")): ogni pezzo di testo separato da uno spazio. */
@@ -749,21 +762,18 @@ object Grabber {
     /** Link verso altre pagine dello STESSO sito, in ordine, senza doppioni, senza sé stessa né file. */
     fun trovaPagine(html: String, baseIn: String): List<Pagina> {
         val doc = Jsoup.parse(html, baseIn)
-        var base = baseIn
-        doc.selectFirst("base[href]")?.let { assoluto(baseIn, it.attr("href"))?.let { b -> base = b } }
-        val ioStessa = senzaBarra(base.substringBefore('#'))
+        val base = baseDi(doc, baseIn)
+        val ioStessa = pulito(base)
         val casa = dominio(base)
         val visti = HashSet<String>()
         val pagine = mutableListOf<Pagina>()
         for ((h, testo) in linkNascosti(doc)) {
-            if (h.isEmpty() || h.startsWith("#") || h.startsWith("mailto:") || h.startsWith("tel:") ||
-                h.startsWith("javascript:") || h.startsWith("data:")) continue
+            if (daSaltare(h)) continue
             val u = assoluto(base, h) ?: continue
             if (u.startsWith("data:") || dominio(u) != casa) continue
-            val k = senzaBarra(u)
+            val k = pulito(u)   // assoluto() ha già tolto il #
             if (k == ioStessa || k in visti) continue
-            val percorso = try { URLDecoder.decode(u.substringBefore('?'), "UTF-8") } catch (e: Exception) { u }.lowercase()
-            if (NON_PAGINE.any { percorso.endsWith(it) }) continue
+            if (eFile(u)) continue
             visti.add(k)
             pagine.add(Pagina(u, nomeBreve(u), testo = testo))
         }
@@ -914,13 +924,13 @@ object Grabber {
         return p
     }
 
+    /** Capitoli nello stesso momento (modo «più pagine»); il sito che dice «rallenta» ne toglie. */
+    const val INSIEME = 8   // 8 anche dopo: la velocità la vuole chi lo usa (10/11), la batteria la mangiava lo schermo acceso
+
     /**
      * Le pagine scelte → salva(sottocartella, foto) per ognuna: «01 chapter-1», «02 …». Le foto che
      * compaiono in più pagine (logo, banner) sono l'arredo del sito e restano fuori.
      */
-    /** Capitoli nello stesso momento (modo «più pagine»); il sito che dice «rallenta» ne toglie. */
-    const val INSIEME = 8   // 8 anche dopo: la velocità la vuole chi lo usa (10/11), la batteria la mangiava lo schermo acceso
-
     fun scaricaPagine(
         pagine: List<Pagina>,
         piccola: (ByteArray) -> Boolean,
@@ -1028,7 +1038,6 @@ object Grabber {
         val vecchi = ris.mancanti.toList(); ris.mancanti.clear()
         val ancora = mutableListOf<Mancante>()
         var arrivate = 0
-        val md = MessageDigest.getInstance("SHA-256")
         for ((k, m) in vecchi.withIndex()) {
             if (stop.get()) { ancora.addAll(vecchi.drop(k)); break }
             if (m.morta) { ancora.add(m); continue }            // link morto sul sito: riprovare non serve
@@ -1046,22 +1055,12 @@ object Grabber {
                 ris.pagineFallite.remove(pg.nome)
                 continue
             }
-            var d: ByteArray? = null                            // una foto sola
-            var morte = 0
-            for (u in m.urls) {
-                val x = try { conRiprova(stop, 2) { scarica(u, m.referer, stop) } } catch (e: Exception) {
-                    if ((e as? GrabError)?.morta == true) morte++; null } ?: continue
-                if (estensione(x) != null) { d = x; break }
-            }
+            val (d, _, morte) = prendi(m.urls, m.referer, stop, fermaFraCandidati = false)   // una foto sola
             if (d == null) {
                 m.morta = m.urls.isNotEmpty() && morte == m.urls.size && !stop.get()   // ora il sito dice 404/410
                 ancora.add(m); continue
             }
-            val imp = md.digest(d).joinToString("") { "%02x".format(it) }
-            val nuova = synchronized(ris.impronte) {
-                if (imp in ris.impronte || piccola(d)) false else { ris.impronte.add(imp); true }
-            }
-            if (!nuova) continue                               // doppione o icona: il posto resta vuoto
+            if (!nuova(d, ris.impronte, piccola)) continue     // doppione o icona: il posto resta vuoto
             val ext = estensione(d)!!
             salva(m.cartella, listOf(Foto(m.stem + ext, d, ext)))
             arrivate++
@@ -1093,10 +1092,5 @@ object Grabber {
             else -> "$morte dead links on the site (the site removed them, nothing to retry)"
         })
         return out
-    }
-
-    fun nomeFile(n: Int, totale: Int, ext: String): String {
-        val cifre = maxOf(3, totale.toString().length)
-        return n.toString().padStart(cifre, '0') + ext
     }
 }

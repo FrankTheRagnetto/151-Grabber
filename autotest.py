@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from PIL import Image
 import grabber
+COSTANTI_VERE = {n: getattr(grabber, n) for n in dir(grabber) if n.lstrip("_").isupper()}   # prima che la suite le accorci
 
 OK = FAIL = 0
 def check(etichetta, cond, dettaglio=""):
@@ -260,13 +261,13 @@ check("G6", grabber._migliore_da_srcset("a.jpg 1x, b.jpg 2x") == "b.jpg")
 check("G6-virgole-url", grabber._migliore_da_srcset("https://x/i.jpg?w=1,2 100w, https://x/j.jpg 900w") == "https://x/j.jpg")
 
 # ---- [K] foto su un altro host (Referer = radice del sito) e solo il lettore del capitolo
-_rp = getattr(grabber, "_referer_per", lambda *a: "assente")
+_rp = grabber._referer_per
 check("K0-referer-stesso", _rp("https://a.it/m/c-1", "https://a.it/i/1.jpg") == "https://a.it/m/c-1")
 check("K0-referer-altro", _rp("https://www.a.it/m/c-1?p=2", "https://cdn.b.com/1.jpg") == "https://www.a.it/")
 check("K0-referer-porta", _rp("http://a.it:81/m", "http://a.it:82/1.jpg") == "http://a.it:81/")
 check("K0-referer-mai-verso-http", _rp("https://a.it/m", "http://cdn.b.com/1.jpg") is None)
 rk = grabber.scarica_tutto(SITO + "/manga/racconto/chapter-45", DL, "Racconto 45")
-ck = _cartella = DL / "Racconto 45"
+ck = DL / "Racconto 45"
 nk = sorted(x.name for x in ck.iterdir()) if ck.is_dir() else []
 check("K1-referer", not REFERER_RIFIUTATI and not rk.fallite, f"rifiutati {REFERER_RIFIUTATI[:2]} fallite {rk.fallite[:2]}")
 check("K2-solo-le-pagine", nk == [f"{i:03d}.jpg" for i in range(1, 7)], str(nk))
@@ -282,7 +283,7 @@ ns = sorted(x.name for x in cs.iterdir()) if cs.is_dir() else []
 check("ST1-quante", len(ns) == 9 and rs.strisce == 1, f"{ns} strisce {rs.strisce}")
 if ns:
     with Image.open(cs / ns[0]) as prima:
-        check("ST2-cucita-intera", prima.size == (400, 650) and list(prima.convert("RGB").getdata()) == list(_grad.getdata()),
+        check("ST2-cucita-intera", prima.size == (400, 650) and list(prima.convert("RGB").get_flattened_data()) == list(_grad.get_flattened_data()),
               str(prima.size))
     with Image.open(cs / ns[1]) as d:
         check("ST3-doppia-intera", d.size == (800, 600), str(d.size))
@@ -338,9 +339,6 @@ INCIAMPI.clear()
 for p in pag:
     p.scelta = p.nome.startswith("chapter")
 ferma = threading.Event()
-def av(f, t, m):
-    if m.startswith("Page 2 of"):
-        ferma.set()
 totali = set()
 def av(f, t, m):
     totali.add(t)
@@ -468,7 +466,6 @@ check("T1-wp", grabber.gemella("https://x/foto-300x200.jpg?v=2") == grabber.geme
 check("T1-diverse", grabber.gemella("https://x/a1.jpg") != grabber.gemella("https://x/a2.jpg"))
 check("T1-cartelle-diverse", grabber.gemella("https://x/123/large.jpg") != grabber.gemella("https://x/456/large.jpg"))
 FILE["/sim.png"] = png(290, 381, (5, 5, 5)); FILE["/sim_2x.png"] = png(580, 762, (5, 5, 5))
-HTML["/doppia"] = '<img src="/sim.png" srcset="/sim_2x.png 2x"><p><a href="/sim.png">link</a></p><img src="/h.jpg">'
 HTML["/doppia2"] = '<img src="/sim.png"><img src="/sim_2x.png"><img src="/h.jpg">'
 r = grabber.scarica_tutto(SITO + "/doppia2", DL, "Gemelle")
 g = sorted(x.name for x in (DL / "Gemelle").iterdir())
@@ -527,7 +524,6 @@ HTML["/lettore/elenco"] = '<a href="/lettore/x/chapter-5">5</a><a href="/lettore
 HTML["/lettore/x/chapter-4"] = TESTA + '<img src="/pag11.jpg">'
 pag = grabber.cerca_pagine(SITO + "/lettore/elenco")
 r = grabber.scarica_pagine(pag, DL, "Lettore")
-c5 = DL / "Lettore" / "1 chapter-5"
 c5 = next((d for d in (DL / "Lettore").iterdir() if d.name.endswith("chapter-5")), None)
 check("F6-capitolo-sfogliato", c5 is not None and [impronta(x.read_bytes()) for x in sorted(c5.iterdir())] == [impronta(COL[k]) for k in range(1, 6)],
       str(sorted(x.name for x in (DL / "Lettore").rglob("*"))))
@@ -683,6 +679,34 @@ check("QD1-niente-bottone", sc.riprova.isHidden(), sc.esito.text())
 check("QD1-detto", "1 dead link on the site" in sc.esito.text() and "missing" not in sc.esito.text(), sc.esito.text())
 check("QD1-verde", sc.esito.property("stato") == "ok", str(sc.esito.property("stato")))
 w.close()
+
+# ---- [PAR] costanti e regole gemelle: Grabber.kt letto come testo deve dire le stesse del PC (UA diversa apposta)
+import re as _rp_re, ast as _ast
+_KT = (Path(__file__).resolve().parent / "android/app/src/main/java/com/the151universe/grabber/Grabber.kt").read_text()
+def _kt(nome):   # la dichiarazione intera (anche su più righe che finiscono con + o ,): (testo, [stringhe])
+    m = _rp_re.search(rf"\bva[lr] {nome}\s*=\s*(.*)", _KT); assert m, nome
+    righe = [m.group(1)]
+    while _rp_re.sub(r"\s*//[^\"]*$", "", righe[-1]).rstrip().endswith(("+", ",")):
+        righe.append(_KT[m.end():].split("\n")[len(righe)])
+    testo = _rp_re.sub(r"\s*//[^\"]*$", "", " ".join(righe)).strip()
+    return testo, [_rp_re.sub(r"\\(.)", r"\1", s) for s in _rp_re.findall(r'"((?:[^"\\]|\\.)*)"', testo)]
+_V = COSTANTI_VERE
+for nome in ("MIN_LATO", "STRISCIA_MAX", "DETTAGLIO_MIN", "SALDATURA_MAX", "LETTORE_MIN", "MAX_BYTES", "SFOGLIA_MAX", "INSIEME"):
+    t, _ = _kt(nome)
+    check(f"PAR-{nome}", eval(compile(_ast.parse(t, mode="eval"), nome, "eval"), {}) == _V[nome], f"Kotlin {t} · PC {_V[nome]}")
+_t, _ = _kt("ATTESE_MS")
+check("PAR-ATTESE", [int(x) for x in _rp_re.findall(r"\d+", _t)] == [s * 1000 for s in _V["ATTESE"]], f"{_t} · PC {_V['ATTESE']}")
+for kt, py in (("IMG_EXT", "IMG_EXT"), ("LAZY", "LAZY_ATTRS"), ("SRCSET", "SRCSET_ATTRS")):
+    check(f"PAR-{kt}", tuple(_kt(kt)[1]) == _V[py], f"{_kt(kt)[1]} · {_V[py]}")
+check("PAR-NON_PAGINE", _V["IMG_EXT"] + tuple(_kt("NON_PAGINE")[1]) == _V["NON_PAGINE"] and _kt("NON_PAGINE")[0].startswith("IMG_EXT +"))
+_regole = _rp_re.findall(r"\bval ((?:FRECCIA|CAPITOLO|PAROLA|CAP)_[A-Z_]+)\s*=\s*Regex", _KT)
+check("PAR-regole-quante", len(_regole) >= 9, str(_regole))
+for nome in _regole:
+    t, pezzi = _kt(nome)
+    py = _V.get("_" + nome)
+    check(f"PAR-{nome}", py is not None and "".join(pezzi) == py.pattern
+          and bool(py.flags & _rp_re.I) == bool(_rp_re.search(r",\s*(I|RegexOption\.IGNORE_CASE)\s*\)$", t)),
+          f"Kotlin {''.join(pezzi)!r} · PC {py.pattern if py else None!r}")
 
 print(f"{OK} OK, {FAIL} FAIL")
 import shutil; shutil.rmtree(RADICE, ignore_errors=True)

@@ -40,19 +40,6 @@ object CuciBitmap : Cucitore {
         } finally { p.recycle() }
     }
 
-    override fun riga(d: ByteArray, y: Int): IntArray? {
-        val bmp = apri(d) ?: return null
-        try { return grigi(bmp, y) } finally { bmp.recycle() }
-    }
-
-    override fun unisci(sopra: ByteArray, sotto: ByteArray): ByteArray? {
-        val a = apri(sopra) ?: return null
-        try {
-            val b = apri(sotto) ?: return null
-            try { return incolla(a, b) } finally { b.recycle() }
-        } finally { a.recycle() }
-    }
-
     /** Ogni foto si apre una volta sola: le righe del taglio e la pagina intera dalle stesse Bitmap
      *  (prima 4 decodifiche intere per coppia, ora 2: batteria). */
     override fun cuciSe(sopra: ByteArray, sotto: ByteArray, vaBene: (fondo: IntArray, cima: IntArray) -> Boolean): ByteArray? {

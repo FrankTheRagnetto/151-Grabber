@@ -21,7 +21,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urljoin, urldefrag, unquote, urlsplit
+from urllib.parse import urljoin, urldefrag, unquote, urlsplit, parse_qsl
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -188,9 +188,7 @@ def trova_immagini(html: str, base: str) -> list[list[str]]:
     (es. il link alla foto grande), gli altri la riserva (la foto mostrata)
     se il primo non risulta un'immagine."""
     zuppa = BeautifulSoup(html, "html.parser")
-    b = zuppa.find("base", href=True)
-    if b:
-        base = urljoin(base, b["href"])
+    base = _base(zuppa, base)
     visti, ordine = set(), []
     tags = []       # il tag di ogni voce, per riconoscere il lettore
     usati = set()   # id() dei tag già presi tramite il genitore
@@ -402,6 +400,13 @@ def troppo_piccola(dati: bytes) -> bool:
     return w < MIN_LATO and h < MIN_LATO
 
 
+def _errore_http(r, testo: str, morta: bool = False) -> GrabError:
+    """Una risposta non 200: 429 e 5xx valgono un altro tentativo (col Retry-After del sito); il 429 tira il freno."""
+    if r.status_code == 429:
+        _RALLENTA[0] += 1
+    return GrabError(testo, riprova=r.status_code == 429 or r.status_code >= 500, attesa=_attesa_sito(r), morta=morta)
+
+
 def _scarica(sess: requests.Session, url: str, referer: str, stop: threading.Event) -> bytes:
     if url.startswith("data:"):
         testa, _, corpo = url.partition(",")
@@ -415,11 +420,7 @@ def _scarica(sess: requests.Session, url: str, referer: str, stop: threading.Eve
         raise GrabError(f"network: {e.__class__.__name__}", riprova=True) from None
     with r:
         if r.status_code != 200:
-            if r.status_code == 429:
-                _RALLENTA[0] += 1
-            raise GrabError(f"the site answered {r.status_code}",
-                            riprova=r.status_code == 429 or r.status_code >= 500, attesa=_attesa_sito(r),
-                            morta=r.status_code in (404, 410))
+            raise _errore_http(r, f"the site answered {r.status_code}", morta=r.status_code in (404, 410))
         attesi = r.headers.get("Content-Length")
         pezzi, tot = [], 0
         for p in r.iter_content(65536):
@@ -473,16 +474,50 @@ def leggi_pagina(sess: requests.Session, link: str) -> tuple[str, str]:
     except requests.RequestException as e:
         raise GrabError(f"Can't open the page ({e.__class__.__name__}).", riprova=True) from None
     if r.status_code != 200:
-        if r.status_code == 429:
-            _RALLENTA[0] += 1
-        raise GrabError(f"The page answered {r.status_code}.",
-                        riprova=r.status_code == 429 or r.status_code >= 500, attesa=_attesa_sito(r))
+        raise _errore_http(r, f"The page answered {r.status_code}.")
     tipo = r.headers.get("Content-Type", "")
     if tipo.startswith("image/"):
         raise GrabError("This link is a single image, not a page.")
     if r.encoding is None or r.encoding.lower() == "iso-8859-1":
         r.encoding = r.apparent_encoding
     return r.text, r.url
+
+
+def _prendi(sess, urls: list, referer: str, stop: threading.Event, stop_fra_candidati: bool = True):
+    """I candidati di una foto in ordine, fino al primo che è davvero un'immagine.
+    Torna (dati o None, motivo dell'ultimo no, quanti candidati il sito dice morti).
+    stop_fra_candidati=False: «riprova» prova tutti i candidati anche dopo Cancel, come ha sempre fatto."""
+    motivo, morte = None, 0
+    for u in urls:
+        if stop_fra_candidati and stop.is_set():
+            break
+        try:
+            dati = con_riprova(lambda: _scarica(sess, u, referer, stop), stop, 2)
+        except Exception as e:
+            motivo = str(e) or e.__class__.__name__
+            morte += 1 if getattr(e, "morta", False) else 0
+            continue
+        if estensione(dati):
+            return dati, motivo, morte
+        motivo = motivo or "not an image"
+    return None, motivo, morte
+
+
+def _nuova(dati: bytes, impronte: set, ris: "Risultato | None" = None) -> bool:
+    """Foto mai vista e non un'icona: si segna in `impronte` e torna True. «Già salvata?» e «ora è salvata»
+    in un gesto solo (più capitoli insieme). Con `ris` conta anche doppioni e icone scartati."""
+    imp = hashlib.sha256(dati).hexdigest()
+    with _LOCK_IMPRONTE:
+        if imp in impronte:
+            if ris is not None:
+                ris.doppie += 1
+            return False
+        if troppo_piccola(dati):
+            if ris is not None:
+                ris.saltate_piccole += 1
+            return False
+        impronte.add(imp)
+    return True
 
 
 def _raccogli(sess, html: str, base: str, ris: Risultato, impronte: set, stop: threading.Event,
@@ -501,21 +536,7 @@ def _raccogli(sess, html: str, base: str, ris: Risultato, impronte: set, stop: t
 
     def uno(i):
         nonlocal fatte
-        motivo = None
-        morte = 0
-        for u in urls[i]:
-            if stop.is_set():
-                break
-            try:
-                dati = con_riprova(lambda: _scarica(sess, u, base, stop), stop, 2)
-            except Exception as e:
-                motivo = str(e) or e.__class__.__name__
-                morte += 1 if getattr(e, "morta", False) else 0
-                continue
-            if estensione(dati):
-                risultati[i] = dati
-                break
-            motivo = motivo or "not an image"
+        risultati[i], motivo, morte = _prendi(sess, urls[i], base, stop)
         if risultati[i] is None and not stop.is_set() and motivo != "not an image":
             with lock:
                 ris.fallite.append((urls[i][0][:200], motivo))
@@ -558,21 +579,9 @@ def _raccogli(sess, html: str, base: str, ris: Risultato, impronte: set, stop: t
         ext = estensione(dati)
         if ext is None:
             continue  # non è un'immagine (svg, pagina d'errore, ...)
-        imp = hashlib.sha256(dati).hexdigest()
-        with _LOCK_IMPRONTE:
-            if imp in impronte:
-                ris.doppie += 1
-                continue
-            if troppo_piccola(dati):
-                ris.saltate_piccole += 1
-                continue
-            impronte.add(imp)
-        tenute.append((dati, ext))
+        if _nuova(dati, impronte, ris):
+            tenute.append((dati, ext))
     return tenute
-
-
-def _arrivate(posti: list) -> int:
-    return sum(1 for x in posti if isinstance(x, tuple))
 
 
 def _scrivi_cartella(dest: Path, posti: list, ris: Risultato, referer: str = "",
@@ -701,6 +710,20 @@ def _pulito(u: str) -> str:
     return urldefrag(u)[0].rstrip("/")
 
 
+def _base(zuppa, base: str) -> str:
+    """Il <base href> della pagina, se c'è: da lì partono i link relativi."""
+    b = zuppa.find("base", href=True)
+    return urljoin(base, b["href"]) if b else base
+
+
+_SALTA = ("#", "javascript:", "mailto:", "tel:", "data:")   # href che non portano a un'altra pagina
+
+
+def _e_file(u: str) -> bool:
+    """Il link porta a un file (foto, pdf, zip…), non a una pagina."""
+    return unquote(u.split("?")[0]).lower().endswith(NON_PAGINE)
+
+
 def pagina_dopo(html: str, base: str, partenza: str, visti: set, lasco: bool,
                 evita: frozenset = frozenset()) -> str | None:
     """Il link della pagina dopo, o None se il capitolo è finito. Prima la freccia
@@ -708,19 +731,17 @@ def pagina_dopo(html: str, base: str, partenza: str, visti: set, lasco: bool,
     a un numero dopo; poi un link qualunque al numero +1; la freccia senza numero
     solo sulle pagine da una foto."""
     zuppa = BeautifulSoup(html, "html.parser")
-    b = zuppa.find("base", href=True)
-    if b:
-        base = urljoin(base, b["href"])
+    base = _base(zuppa, base)
     casa, io = _dominio(base), urldefrag(base)[0]
 
     def buono(h):
         h = (h or "").strip()
-        if not h or h.startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
+        if not h or h.startswith(_SALTA):
             return None
         u = urldefrag(urljoin(base, h))[0]
         if (not u.startswith(("http://", "https://")) or _dominio(u) != casa or _chiave(u) == _chiave(io)
                 or _pulito(u) in visti or _pulito(u) in evita
-                or unquote(u.split("?")[0]).lower().endswith(NON_PAGINE)
+                or _e_file(u)
                 or not _stesso_capitolo(partenza, u, lasco)):
             return None
         return u
@@ -856,18 +877,15 @@ class Pagina:
 
 
 def _host(u: str) -> str:
-    from urllib.parse import urlsplit
     h = (urlsplit(u).hostname or "").lower()
     return h[4:] if h.startswith("www.") else h
 
 
 def _segmenti(u: str) -> list:
-    from urllib.parse import urlsplit
     return [unquote(x) for x in urlsplit(u).path.split("/") if x]
 
 
 def nome_breve(u: str, profondita: int = 1) -> str:
-    from urllib.parse import urlsplit
     seg = _segmenti(u)
     q = urlsplit(u).query
     nome = "/".join(seg[-profondita:]) if seg else "home"
@@ -906,23 +924,21 @@ def trova_pagine(html: str, base: str) -> list:
     """I link verso altre pagine dello STESSO sito, nell'ordine della pagina, senza
     doppioni, senza la pagina stessa, senza file (foto, pdf, zip…)."""
     zuppa = BeautifulSoup(html, "html.parser")
-    b = zuppa.find("base", href=True)
-    if b:
-        base = urljoin(base, b["href"])
-    io_stessa = urldefrag(base)[0].rstrip("/")
+    base = _base(zuppa, base)
+    io_stessa = _pulito(base)
     casa = _dominio(base)
     visti, pagine = set(), []
     for h, testo in _link_nascosti(zuppa):
-        if not h or h.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+        if not h or h.startswith(_SALTA):
             continue
         u = urldefrag(urljoin(base, h))[0]
         if not u.startswith(("http://", "https://")) or _dominio(u) != casa:
             continue
-        if u.rstrip("/") == io_stessa or u.rstrip("/") in visti:
+        if _pulito(u) == io_stessa or _pulito(u) in visti:
             continue
-        if unquote(u.split("?")[0]).lower().endswith(NON_PAGINE):
+        if _e_file(u):
             continue
-        visti.add(u.rstrip("/"))
+        visti.add(_pulito(u))
         pagine.append(Pagina(u, nome_breve(u), testo=testo))
     # nomi uguali (es. /a/capitolo-1 e /b/capitolo-1): si allunga finché si distinguono
     for prof in (2, 3):
@@ -967,7 +983,6 @@ def _cartella(seg: list) -> str:
 
 def _domanda(u: str) -> str:
     """La parte dopo «?» senza ciò che cambia: «?episode_no=#&title_no=#»."""
-    from urllib.parse import parse_qsl
     return "?" + "&".join(sorted(f"{k}={_norma(v)}" for k, v in parse_qsl(urlsplit(u).query, True)))
 
 
@@ -1267,26 +1282,13 @@ def riprova_mancanti(ris: Risultato, avanzamento=None, stop: threading.Event | N
             if m.pagina.nome in ris.pagine_fallite:
                 ris.pagine_fallite.remove(m.pagina.nome)
             continue
-        dati = None                                    # una foto sola
-        morte = 0
-        for u in m.urls:
-            try:
-                d = con_riprova(lambda: _scarica(sess, u, m.referer, stop), stop, 2)
-            except Exception as e:
-                morte += 1 if getattr(e, "morta", False) else 0
-                continue
-            if estensione(d):
-                dati = d
-                break
+        dati, _, morte = _prendi(sess, m.urls, m.referer, stop, stop_fra_candidati=False)   # una foto sola
         if dati is None:
             m.morta = bool(m.urls) and morte == len(m.urls) and not stop.is_set()   # ora il sito dice 404/410
             ancora.append(m)
             continue
-        imp = hashlib.sha256(dati).hexdigest()
-        with _LOCK_IMPRONTE:
-            if imp in ris._impronte or troppo_piccola(dati):
-                continue                               # era un doppione o un'icona: il posto resta vuoto
-            ris._impronte.add(imp)
+        if not _nuova(dati, ris._impronte):
+            continue                                   # era un doppione o un'icona: il posto resta vuoto
         m.cartella.mkdir(parents=True, exist_ok=True)
         _scrivi_guadagnato(m.cartella / f"{m.stem}{estensione(dati)}", dati)
         arrivate += 1
